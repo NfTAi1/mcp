@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.15.0 (2026-12-06)
+### Added
+- **More settings in `create_post` `platform_content`** (all optional; posts without them are sent exactly as before):
+  - Instagram: `collaborators` (up to 3 usernames; feed posts, Reels and carousels), `userTags` (people tags on a single photo or a Reel) and `locationId` (the id of a Facebook Page that has an address). Trial Reels take `trialGraduation`: `"manual"` (default) or `"auto"`.
+  - LinkedIn: polls (`pollQuestion`, `pollOptions` with 2 to 4 answers, `pollDuration`; a poll post has no media) and image `altText`.
+  - Threads: `replyControl` (who can reply), polls (`pollEnabled`, `pollOptions` with 2 to 4 answers, text posts only), `quotePostId` (the numeric id of the Threads post to quote) and image `altText`.
+  - TikTok: `postMode: "draft"` sends the post to the creator's TikTok inbox to finish in the TikTok app. A video draft has no caption. TikTok allows 5 waiting drafts in 24 hours.
+  - Telegram and Discord: polls and up to 5 link `buttons`. Discord forum and media channels take a `threadTitle` (the first line is used when it is empty).
+- **First comments** (`firstComment`) now work on Facebook, Instagram (not Stories), Threads and LinkedIn, as well as X and YouTube. An account connected before comments were allowed publishes without the comment until it is reconnected once; the result warnings say so.
+- **`delete_post` takes `delete_on_platforms`**: also delete the published copies on X, Instagram, Threads, Facebook, LinkedIn, YouTube, Pinterest, Google Business Profile, WordPress (moved to trash) or Bluesky. The default is none: a published post stays live unless you list platforms.
+- New tool `get_account_insights`: how one connected account is doing, straight from the platform. Followers, headline numbers for 7, 30 or 90 days, daily trends, audience breakdowns and recent posts with their numbers, for Instagram, Facebook Pages, Threads, LinkedIn Pages, TikTok, YouTube and Pinterest. Cached for 30 minutes; `refresh: true` gets new numbers at most once per 5 minutes per account. Not on the ChatGPT app until its next version.
+- **One connection for every workspace.** A workspace is usually one client or brand. When you connect an AI app you can now choose "All your workspaces" (the default when you have more than one), and every tool takes an optional `workspace`: the workspace name or id. Leave it out and reads use the default workspace. A connection that can use several workspaces must name one for any change, so a post never lands in the wrong client.
+- New tool `list_workspaces`: each workspace with its time zone, the accounts connected in it, posts waiting for approval and upcoming posts.
+- Tool results start with `Workspace: <name>` when the connection can use several workspaces, so you always see where it acted.
+- `list_accounts` shows each account's home workspace (where it was connected), and posts that target an account from another workspace go through with a warning.
+- **Facebook Page Stories.** `create_post` takes `platform_content.facebook.contentType: "Story"`: one photo or one video (3 to 60 seconds; a Story has no caption). Instagram and Facebook Story videos over 60 seconds are now refused when the post is made, with the fix, instead of failing at publish.
+### Unchanged
+- The ChatGPT app keeps its approved tools exactly as they are (no `workspace` field, no `list_workspaces`) until a new version is reviewed. Connections approved before this change keep their one workspace.
+
+## 1.14.2 (2026-10-23)
+
+- Docs: README and server description list all 13 platforms (Google Business Profile and WordPress added), the current plan ladder (Lite, Starter, Growth, Scale; 7-day trial, card required) and no AI model names. No tool changes.
+
 ## 1.14.1 (2026-10-20)
 ### Fixed
 - `create_media_upload` now says how to send each file: follow the `protocol` in the response. "put" (videos and PDFs): PUT the raw bytes with the same Content-Type. "multipart-form" (images): POST a multipart form with the file in a field named `file`. It used to say PUT for everything, which fails for images.

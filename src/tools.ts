@@ -8,7 +8,7 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { PostEverywhereClient, currentTool } from './client.js';
+import { PostEverywhereClient, currentTool, currentWorkspace, type WorkspaceCall } from './client.js';
 
 export interface RegisterToolsOptions {
   /**
@@ -25,6 +25,35 @@ export interface RegisterToolsOptions {
    * endpoint hides those; every other surface keeps them.
    */
   hideTools?: readonly string[];
+  /**
+   * Add the optional `workspace` field to the tools (all-workspace connections,
+   * Nov 3 2026). Default true. The ChatGPT app surface sets false: its approved
+   * tools must stay exactly as reviewed until a new version is submitted.
+   */
+  workspaceParam?: boolean;
+}
+
+/** Tools that never take a workspace: the list itself, and platform facts. */
+const NO_WORKSPACE_PARAM = new Set(['list_workspaces', 'get_platform_rules']);
+
+const WORKSPACE_PARAM = z
+  .string()
+  .optional()
+  .describe(
+    'Workspace to work in: its name or id from list_workspaces. A workspace is usually one client or brand. '
+    + 'Leave it out to use the default workspace. A connection that can use several workspaces must name one for any change.',
+  );
+
+/** Put "Workspace: <name>" at the top of a tool result, when the API said which one it used. */
+function labelWorkspace(result: any, call: WorkspaceCall): any {
+  try {
+    const label = `Workspace: ${call.usedName || call.usedId}`;
+    const first = result?.content?.[0];
+    if (first && first.type === 'text' && typeof first.text === 'string') {
+      return { ...result, content: [{ ...first, text: `${label}\n${first.text}` }, ...result.content.slice(1)] };
+    }
+  } catch { /* leave the result as it is */ }
+  return result;
 }
 
 /**
@@ -33,6 +62,9 @@ export interface RegisterToolsOptions {
  * directory review the smallest possible surface; Jamie, 29 Sep 2026).
  */
 export const CHATGPT_HIDDEN_TOOLS = [
+  // Nov 3 2026: all-workspace connections. Off the ChatGPT app until a new
+  // version with it is submitted and approved; the app keeps one workspace.
+  'list_workspaces',
   'connect_credential_account',
   'generate_image',
   // ChatGPT writes captions itself, so this metered tool adds nothing there
@@ -47,19 +79,116 @@ export const CHATGPT_HIDDEN_TOOLS = [
   'list_webhooks',
   'delete_webhook',
   'test_webhook',
+  // Dec 2 2026: account insights. Off the ChatGPT app until a new version
+  // with it is submitted and approved.
+  'get_account_insights',
 ] as const;
 
+/** Exactly what the /chatgpt endpoint uses (mcp-server/src/http.ts). Frozen by tests. */
+export const CHATGPT_SURFACE_OPTIONS: RegisterToolsOptions = { hideTools: CHATGPT_HIDDEN_TOOLS, workspaceParam: false };
+
+/**
+ * create_post's platform_content description. The approved ChatGPT app keeps the exact reviewed
+ * text (tests/lib/mcp-chatgpt-surface-frozen.test.ts) until a new version is submitted; every
+ * other surface describes Facebook Page Stories, which publish since Dec 2 2026.
+ */
+const CREATE_POST_PLATFORM_CONTENT_APPROVED = 'Per-platform overrides keyed by platform name (e.g. {"instagram": {...}}). Each entry may set "content" (platform-specific caption) and "contentType" (the post format for that platform). contentType values: Instagram "Post" | "Reels" | "Story" | "Trial Reel"; Facebook "Post" | "Reels" for a video ("Reels" posts it as a Reel, "Post" as a regular video; a landscape video always posts as a regular video; Facebook Stories are not supported and are refused with a 400); YouTube "Video" | "Short". Omit contentType to use the platform default (video media defaults to Reels on Instagram). Each entry may also set "settings" with platform-specific options, e.g. Pinterest {"settings": {"boardId": "...", "link": "https://...", "title": "..."}} to pick the board and destination link, YouTube {"settings": {"title": "..."}}. YOUTUBE SETTINGS (all optional, camelCase or snake_case): {"youtube": {"settings": {"title": "<max 100; default first caption line>", "description": "<max 5000; default the caption>", "tags": ["a","b"], "categoryId": "22 People & Blogs (default) | 23 Comedy | 24 Entertainment | 26 Howto & Style | 27 Education | 28 Science & Technology | 10 Music | 20 Gaming | 17 Sports", "privacyStatus": "public|unlisted|private", "madeForKids": false, "containsSyntheticMedia": true (discloses realistic AI-altered content), "notifySubscribers": true, "license": "youtube|creativeCommon", "embeddable": true, "publicStatsViewable": true, "defaultLanguage": "en" (title and description language), "coverPhotoUrl": "<https JPG/PNG: the YouTube thumbnail; or use the cover_photo parameter>"}}}. Adding to playlists and a first comment are NOT available yet. YouTube decides what is a Short (square or vertical, up to 3 minutes); contentType "Short" is informational. Age restriction, paid promotion, comments on/off, Shorts remixing and caption certification cannot be set through YouTube\'s API (YouTube Studio only). Invalid YouTube settings are refused with a 400. MORE PLATFORM SETTINGS (keys are camelCase unless shown; all optional; these snake_case spellings are also accepted and converted: first_comment, alt_text, media_alt_text, reply_settings, privacy_level, disable_comment, disable_duet, disable_stitch, video_type, cover_photo_url, topic_tag, link_attachment, board_id, board_section_id, comment_status): TIKTOK {"tiktok": {"settings": {"privacyLevel": "PUBLIC_TO_EVERYONE|MUTUAL_FOLLOW_FRIENDS|FOLLOWER_OF_CREATOR|SELF_ONLY", "disableComment": false, "disableDuet": false, "disableStitch": false, "commercialContentEnabled": true + "brandOrganicToggle": true (promoting your own business) and/or "brandContentToggle": true (paid partnership), "isAIGC": true (AI-generated label), "title": "...", "videoCoverTimestamp": <ms into the video for the cover frame>, "photoCoverIndex": <0-based cover image for photo posts>, "autoAddMusic": true (photo posts)}}}. TikTok takes no custom cover image. X (also): "replySettings": "everyone|following|mentionedUsers", a poll with "pollEnabled": true, "pollOptions": [{"text": "A"}, {"text": "B"}] (2-4, no media) and "pollDuration": <minutes, default 1440>, "quoteTweetUrl": "https://x.com/.../status/<id>", "mediaAltText": "<alt text for the images>", "firstComment": "<posted as a reply>". INSTAGRAM (also): "altText": "<alt text, image posts>", "location": "<place name>" + "locationId": "<Facebook Page id of the place>" (both needed). Tagging people, collaborators and product tags are not available. FACEBOOK: "link": "https://..." (link card), "videoType": "reel|regular" (a landscape video always posts as a regular video), "placeId": "<place id>" + "placeName": "...", "callToAction": {"type": "LEARN_MORE|SHOP_NOW|SIGN_UP|...", "value": "https://..."} (needs "link"). LINKEDIN: "visibility": "PUBLIC|CONNECTIONS|LOGGED_IN_MEMBERS", "disableReshare": true. THREADS: "topicTag": "<one topic>", "linkAttachment": "https://..." (text-only posts). PINTEREST (also): "description": "<max 500>", "altText": "...", "boardSectionId": "<section id>" (title max 100). BLUESKY: "altText": "...", "language": "en", "replyControl": "everybody|nobody|mentioned|following", "contentLabel": "sexual|nudity|porn|graphic-media". TELEGRAM: "silent": true, "protectContent": true (no forwarding or saving), "captionAboveMedia": true, "mediaSpoiler": true, "linkPreview": "off|large|small", "linkPreviewAboveText": true. DISCORD: "username": "<max 80, cannot contain clyde or discord>", "avatarUrl": "https://...", "suppressMentions": true, "silent": true. WORDPRESS (also): "commentStatus": "open|closed". A first comment (firstComment) works on X and YouTube (YouTube needs the channel reconnected once to allow comments; otherwise the video publishes without it and the result warnings say so); on Instagram, Facebook, LinkedIn and Threads it is not available, so it is removed and the response notes say so. X: {"x": {"settings": {"made_with_ai": true, "paid_partnership": true, "community_id": "<numeric X Community id>"}}} adds X\'s disclosure labels or posts into a Community the account belongs to. X ARTICLE (long-form, X Premium accounts only): {"x": {"content": "<body: # headings, - lists, > quotes, **bold**, *italic*, [links](https://...)>", "settings": {"post_type": "article", "title": "<max 100 chars>"}}} with ONLY X account ids, up to 5 images in media_ids (the first is the cover, 2000x800 looks best; place others inline with a line ![caption](image:2), or they go at the end), no video, body up to 25,000 characters. The body also supports --- dividers, ```code``` blocks, | tables |, a line that is just an X post link (embeds it) and ![caption](https://image-url). Limited to 2 published articles per X account per 24 hours. WORDPRESS BLOG POST: {"wordpress": {"content": "<body, same formatting as X Articles; raw HTML is kept as-is>", "settings": {"title": "<max 200 chars; default = a leading # Heading, else the first line>", "status": "publish|draft|pending|private", "excerpt": "<max 1000>", "tags": ["a"], "categories": ["News"], "slug": "...", "featuredImage": "first|none"}}} with WordPress account ids (other platforms in the same call use the top-level content), up to 20 images + 1 video in media_ids (the first image is the featured image; place others inline with ![caption](image:N), or they go at the end; the video goes at the top), body up to 200,000 characters. tags/categories take arrays or a comma string (categories also take numeric ids); missing tags are created. A blog post with no title is refused with a 400. GOOGLE BUSINESS PROFILE POST (google_business): {"google_business": {"content": "<optional text for Google only, max 1500 chars>", "settings": {"post_type": "update|event|offer", "button": "none|book|order|shop|learn_more|sign_up|call", "button_url": "https://...", "event_title": "<max 58>", "start_date": "YYYY-MM-DD or YYYY-MM-DDTHH:mm", "end_date": "...", "coupon_code": "...", "redeem_url": "https://...", "terms": "..."}}}. Text up to 1500 characters, at most 1 photo (JPG or PNG), no video. button_url is required for every button except call. Event and offer posts need event_title, start_date and end_date (business local time). Offer posts have no button. Do not put phone numbers in the text: Google may reject those posts. An invalid Google Business Profile post is refused with a 400.';
+/** Platforms delete_post can also delete from (?delete_on_platforms=, the v1 API's list). */
+const DELETE_ON_PLATFORMS = ['x', 'instagram', 'threads', 'facebook', 'linkedin', 'youtube', 'pinterest', 'google_business', 'wordpress', 'bluesky'] as const;
+const DELETE_ON_PLATFORM_LABELS: Record<string, string> = {
+  x: 'X', instagram: 'Instagram', threads: 'Threads', facebook: 'Facebook', linkedin: 'LinkedIn', youtube: 'YouTube',
+  pinterest: 'Pinterest', google_business: 'Google Business Profile', wordpress: 'WordPress', bluesky: 'Bluesky',
+};
+
+/**
+ * Every non-ChatGPT surface: the approved text with what changed since. Each pair is
+ * [approved wording, current wording]; tests/lib/mcp-platform-content-dec4.test.ts checks that
+ * every approved wording is still found, so none of these can silently stop applying.
+ */
+export const CREATE_POST_PLATFORM_CONTENT_UPDATES: ReadonlyArray<readonly [string, string]> = [
+  // Facebook Page Stories (Dec 2 2026).
+  [
+    'contentType values: Instagram "Post" | "Reels" | "Story" | "Trial Reel"; Facebook "Post" | "Reels" for a video ("Reels" posts it as a Reel, "Post" as a regular video; a landscape video always posts as a regular video; Facebook Stories are not supported and are refused with a 400); YouTube "Video" | "Short".',
+    'contentType values: Instagram "Post" | "Reels" | "Story" | "Trial Reel"; Facebook "Post" | "Reels" | "Story" ("Reels" posts a video as a Reel, "Post" as a regular video; a landscape video always posts as a regular video); YouTube "Video" | "Short". A Story (Instagram, or a Facebook Page) takes exactly one photo or one video, and a Story video must be 3 to 60 seconds (9:16 looks best); a Facebook Story has no caption, so the text is not posted there. Anything else is refused with a 400 that says why.',
+  ],
+  // Trial Reel: manual by default (Dec 4 2026).
+  [
+    'Omit contentType to use the platform default (video media defaults to Reels on Instagram).',
+    'Omit contentType to use the platform default (video media defaults to Reels on Instagram). A Trial Reel is shown first to people who do not follow the account; "trialGraduation": "manual" (default: share it to followers in the Instagram app) or "auto" (Instagram shares it to followers if it does well).',
+  ],
+  // TikTok send as draft (Dec 4 2026).
+  [
+    'TikTok takes no custom cover image.',
+    `TikTok takes no custom cover image. "postMode": "draft" (post_mode; default "direct") sends the post to the creator's TikTok inbox to finish and post in the TikTok app: a video draft takes no caption, and privacy, comment, duet, stitch and disclosure settings are not used. TikTok allows 5 waiting drafts in 24 hours.`,
+  ],
+  // Instagram collaborators, people tags, location (Dec 4 2026).
+  [
+    'INSTAGRAM (also): "altText": "<alt text, image posts>", "location": "<place name>" + "locationId": "<Facebook Page id of the place>" (both needed). Tagging people, collaborators and product tags are not available.',
+    'INSTAGRAM (also): "altText": "<alt text, image posts>", "locationId": "<numeric id of a Facebook Page that has an address>" (location_id; not on Stories), "collaborators": ["username"] (up to 3 usernames without @; feed posts, Reels and carousels, not Stories), "userTags": ["username"] or [{"username": "...", "x": 0.5, "y": 0.5}] (user_tags; x and y from 0 to 1; a single photo or a Reel, public accounts only; if Instagram refuses a tag the post goes out without tags and the result warnings say so). Product tags are not available.',
+  ],
+  // LinkedIn polls and alt text (Dec 4 2026).
+  [
+    'LINKEDIN: "visibility": "PUBLIC|CONNECTIONS|LOGGED_IN_MEMBERS", "disableReshare": true.',
+    'LINKEDIN: "visibility": "PUBLIC|CONNECTIONS|LOGGED_IN_MEMBERS", "disableReshare": true, a poll with "pollQuestion" (up to 140 characters), "pollOptions": ["A", "B"] (2 to 4 answers of up to 30 characters) and "pollDuration": "ONE_DAY|THREE_DAYS|SEVEN_DAYS|FOURTEEN_DAYS" (default SEVEN_DAYS; a poll post has no media), "altText": "<alt text for images that have none of their own, up to 4,086 characters>".',
+  ],
+  // Threads who can reply, polls, quote posts, alt text (Dec 4 2026).
+  [
+    'THREADS: "topicTag": "<one topic>", "linkAttachment": "https://..." (text-only posts).',
+    'THREADS: "topicTag": "<one topic>", "linkAttachment": "https://..." (text-only posts), "replyControl": "everyone|accounts_you_follow|mentioned_only|followers_only|parent_post_author_only", a poll with "pollEnabled": true and "pollOptions": ["A", "B"] (2 to 4 answers of up to 25 characters, text posts only), "quotePostId": "<numeric id of the Threads post to quote>", "altText": "<alt text for photos and videos that have none of their own, up to 1,000 characters>". Invalid values are refused with a 400.',
+  ],
+  // Telegram polls and link buttons (Dec 4 2026).
+  [
+    '"linkPreview": "off|large|small", "linkPreviewAboveText": true.',
+    '"linkPreview": "off|large|small", "linkPreviewAboveText": true, "buttons": [{"label": "...", "url": "https://..."}] (up to 5 link buttons; not on a group of photos), a poll with "pollEnabled": true, "pollQuestion" (up to 300 characters), "pollOptions": ["A", "B"] (2 to 10 answers of up to 100 characters), "pollDurationHours" (1 to 730, or leave it out for no end), "pollMultiSelect": true, "pollAnonymous": false (default true); the poll is sent as its own message right after the post.',
+  ],
+  // Discord polls, link buttons, forum channels (Dec 4 2026).
+  [
+    '"suppressMentions": true, "silent": true.',
+    '"suppressMentions": true, "silent": true, "buttons": [{"label": "...", "url": "https://..."}] (up to 5 link buttons), a poll with "pollEnabled": true, "pollQuestion" (up to 300 characters), "pollOptions": ["A", "B"] (2 to 10 answers of up to 55 characters), "pollDurationHours" (1 to 768, default 24), "pollMultiSelect": true; the poll is sent as its own message right after the post. "threadTitle" (up to 100 characters) is the post title in a forum or media channel; when it is blank the first line of the text is used.',
+  ],
+  // First comments on Meta and LinkedIn (Dec 1 2026).
+  [
+    'A first comment (firstComment) works on X and YouTube (YouTube needs the channel reconnected once to allow comments; otherwise the video publishes without it and the result warnings say so); on Instagram, Facebook, LinkedIn and Threads it is not available, so it is removed and the response notes say so.',
+    'A first comment (firstComment) works on X, Facebook, Instagram (not Stories), Threads, LinkedIn and YouTube. A Facebook, Instagram or Threads account connected before comments were allowed, or a YouTube channel that has not allowed comments, publishes without the comment until it is reconnected once; the result warnings say so.',
+  ],
+];
+const CREATE_POST_PLATFORM_CONTENT = CREATE_POST_PLATFORM_CONTENT_UPDATES.reduce(
+  (text, [approved, current]) => text.replace(approved, current),
+  CREATE_POST_PLATFORM_CONTENT_APPROVED,
+);
+function createPostPlatformContentDescription(chatgptSurface: boolean): string {
+  return chatgptSurface ? CREATE_POST_PLATFORM_CONTENT_APPROVED : CREATE_POST_PLATFORM_CONTENT;
+}
+
 export function registerTools(rawServer: McpServer, client: PostEverywhereClient, opts?: RegisterToolsOptions) {
+  // The approved ChatGPT app surface (no workspace field): keeps its reviewed wording.
+  const chatgptSurface = opts?.workspaceParam === false;
   const hideImageGeneration = opts?.disableImageGeneration ?? (process.env.MCP_DISABLE_IMAGE_GENERATION === '1');
   const hidden = new Set<string>(opts?.hideTools ?? []);
+  const workspaceParam = opts?.workspaceParam !== false;
   // Same API as McpServer.registerTool, but skips hidden tools for this surface.
   const server = {
     // Each tool runs with its name in scope, so the API calls it makes are
     // labelled with it in the customer's logs (client.ts currentTool).
-    registerTool: ((name: string, config: any, cb: any) =>
-      hidden.has(name)
-        ? undefined
-        : rawServer.registerTool(name, config, (...args: any[]) => currentTool.run(name, () => cb(...args)))) as McpServer['registerTool'],
+    registerTool: ((name: string, config: any, cb: any) => {
+      if (hidden.has(name)) return undefined;
+      // ChatGPT app surface: exactly the reviewed definitions and behaviour.
+      if (!workspaceParam || NO_WORKSPACE_PARAM.has(name)) {
+        return rawServer.registerTool(name, config, (...args: any[]) => currentTool.run(name, () => cb(...args)));
+      }
+      // Every other surface: an optional `workspace`, sent as X-PE-Workspace, and
+      // the result names the workspace the API used (all-workspace connections).
+      const withWorkspace = { ...config, inputSchema: { ...(config.inputSchema || {}), workspace: WORKSPACE_PARAM } };
+      return rawServer.registerTool(name, withWorkspace, (...args: any[]) => currentTool.run(name, async () => {
+        const a0 = args[0];
+        const requested = a0 && typeof a0 === 'object' && typeof a0.workspace === 'string' && a0.workspace.trim()
+          ? a0.workspace.trim()
+          : undefined;
+        const call: WorkspaceCall = { requested };
+        const result = await currentWorkspace.run(call, () => cb(...args));
+        return call.usedId ? labelWorkspace(result, call) : result;
+      }));
+    }) as McpServer['registerTool'],
   };
 
   // ─── Brand ────────────────────────────────────────────────
@@ -248,7 +377,7 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
     'create_post',
     {
       title: 'Create Post',
-      description: 'Create a social media post on PostEverywhere. Three modes: (1) PUBLISH NOW — give content + account_ids, omit scheduled_for; (2) SCHEDULE — add scheduled_for; (3) DRAFT for human review — set draft: true, which saves the post WITHOUT publishing it (it appears in the user\'s PostEverywhere app and via list_posts(status:"draft"); you then publish it with schedule_post once approved). Use draft mode whenever a human wants to check posts before they go live. Supports per-platform overrides and media. THREADS: put part 1 in content and the parts that follow in thread_posts; the post goes out as a real linked thread (each part replies to the one before) on X and Bluesky, and as follow-up messages on Telegram and Discord (Threads chains are not available yet: a Threads account gets part 1 only). Returns the post ID, its status, and the next step to take. Irreversible in publish-now and schedule modes: a post that a social network has published stays public, and PostEverywhere cannot recall it.',
+      description: 'Create a social media post on PostEverywhere. Three modes: (1) PUBLISH NOW — give content + account_ids, omit scheduled_for; (2) SCHEDULE — add scheduled_for; (3) DRAFT for human review — set draft: true, which saves the post WITHOUT publishing it (it appears in the user\'s PostEverywhere app and via list_posts(status:"draft"); you then publish it with schedule_post once approved). Use draft mode whenever a human wants to check posts before they go live. Supports per-platform overrides and media. THREADS: put part 1 in content and the parts that follow in thread_posts; the post goes out as a real linked thread (each part replies to the one before) on X and Bluesky, and as follow-up messages on Telegram and Discord (Threads chains are not available yet: a Threads account gets part 1 only). Returns the post ID, its status, and the next step to take. Before accepting a scheduled or publish-now post, PostEverywhere checks for failures it can already see; if it finds one it returns a 400 with error code "preflight_failed" and error.details.preflight.blockers, a list of issues each with a code (e.g. account_needs_reconnect, tiktok_daily_cap, ig_daily_cap, fb_reels_daily_cap, youtube_daily_cap, x_too_long, tiktok_video_too_small, tiktok_png_photo, ig_aspect_ratio, file_too_large), a plain message, and fix.kind (reconnect, move_time, shorten, replace_media or remove_account; move_time may include fix.suggestedTime, the earliest time that works). Fix the issue and try again; retrying the same request will fail the same way. A successful response may include warnings, which never block. Irreversible in publish-now and schedule modes: a post that a social network has published stays public, and PostEverywhere cannot recall it.',
       inputSchema: {
       content: z.string().describe('The text content of the post'),
       account_ids: z.array(z.number()).optional().describe('Social account IDs to post to (from list_accounts). REQUIRED to publish or schedule; OPTIONAL for a draft (accounts can be chosen later when you call schedule_post).'),
@@ -265,7 +394,7 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
       }).optional().describe('Cover image for a VIDEO post. On YouTube it becomes the video\'s custom THUMBNAIL (YouTube only allows custom thumbnails on verified channels: youtube.com/verify; 1280x720 JPG or PNG is best). Instagram Reels, Facebook videos and LinkedIn videos use it as the cover. TikTok does not take a cover image (pick a frame with platform_content.tiktok.settings.videoCoverTimestamp in milliseconds). Give media_id or url. For one platform only, set platform_content.<platform>.settings.coverPhotoUrl instead.'),
       schedule_at: z.enum(['best_time']).optional().describe('Set to "best_time" to schedule at the next best time for these accounts: the soonest of their top three best times (see get_best_times), at least 30 minutes from now. Use it when the user says "post it at the best time" or "when it will do best". Needs account_ids. Mutually exclusive with scheduled_for and use_queue. The response says which time was picked and what it is based on; tell the user.'),
       use_queue: z.boolean().optional().describe('Set true to let the workspace posting queue choose the time: the next free slot is allocated at create time. Use this instead of scheduled_for when the user says "add it to the queue", "post it at my usual times", or "whenever is next free". Mutually exclusive with scheduled_for - sending both is rejected. Call get_queue first if you want to tell the user WHICH slot they will get.'),
-      platform_content: z.record(z.any()).optional().describe('Per-platform overrides keyed by platform name (e.g. {"instagram": {...}}). Each entry may set "content" (platform-specific caption) and "contentType" (the post format for that platform). contentType values: Instagram "Post" | "Reels" | "Story" | "Trial Reel"; Facebook "Post" | "Reels" for a video ("Reels" posts it as a Reel, "Post" as a regular video; a landscape video always posts as a regular video; Facebook Stories are not supported and are refused with a 400); YouTube "Video" | "Short". Omit contentType to use the platform default (video media defaults to Reels on Instagram). Each entry may also set "settings" with platform-specific options, e.g. Pinterest {"settings": {"boardId": "...", "link": "https://...", "title": "..."}} to pick the board and destination link, YouTube {"settings": {"title": "..."}}. YOUTUBE SETTINGS (all optional, camelCase or snake_case): {"youtube": {"settings": {"title": "<max 100; default first caption line>", "description": "<max 5000; default the caption>", "tags": ["a","b"], "categoryId": "22 People & Blogs (default) | 23 Comedy | 24 Entertainment | 26 Howto & Style | 27 Education | 28 Science & Technology | 10 Music | 20 Gaming | 17 Sports", "privacyStatus": "public|unlisted|private", "madeForKids": false, "containsSyntheticMedia": true (discloses realistic AI-altered content), "notifySubscribers": true, "license": "youtube|creativeCommon", "embeddable": true, "publicStatsViewable": true, "defaultLanguage": "en" (title and description language), "coverPhotoUrl": "<https JPG/PNG: the YouTube thumbnail; or use the cover_photo parameter>"}}}. Adding to playlists and a first comment are NOT available yet. YouTube decides what is a Short (square or vertical, up to 3 minutes); contentType "Short" is informational. Age restriction, paid promotion, comments on/off, Shorts remixing and caption certification cannot be set through YouTube\'s API (YouTube Studio only). Invalid YouTube settings are refused with a 400. MORE PLATFORM SETTINGS (keys are camelCase unless shown; all optional; these snake_case spellings are also accepted and converted: first_comment, alt_text, media_alt_text, reply_settings, privacy_level, disable_comment, disable_duet, disable_stitch, video_type, cover_photo_url, topic_tag, link_attachment, board_id, board_section_id, comment_status): TIKTOK {"tiktok": {"settings": {"privacyLevel": "PUBLIC_TO_EVERYONE|MUTUAL_FOLLOW_FRIENDS|FOLLOWER_OF_CREATOR|SELF_ONLY", "disableComment": false, "disableDuet": false, "disableStitch": false, "commercialContentEnabled": true + "brandOrganicToggle": true (promoting your own business) and/or "brandContentToggle": true (paid partnership), "isAIGC": true (AI-generated label), "title": "...", "videoCoverTimestamp": <ms into the video for the cover frame>, "photoCoverIndex": <0-based cover image for photo posts>, "autoAddMusic": true (photo posts)}}}. TikTok takes no custom cover image. X (also): "replySettings": "everyone|following|mentionedUsers", a poll with "pollEnabled": true, "pollOptions": [{"text": "A"}, {"text": "B"}] (2-4, no media) and "pollDuration": <minutes, default 1440>, "quoteTweetUrl": "https://x.com/.../status/<id>", "mediaAltText": "<alt text for the images>", "firstComment": "<posted as a reply>". INSTAGRAM (also): "altText": "<alt text, image posts>", "location": "<place name>" + "locationId": "<Facebook Page id of the place>" (both needed). Tagging people, collaborators and product tags are not available. FACEBOOK: "link": "https://..." (link card), "videoType": "reel|regular" (a landscape video always posts as a regular video), "placeId": "<place id>" + "placeName": "...", "callToAction": {"type": "LEARN_MORE|SHOP_NOW|SIGN_UP|...", "value": "https://..."} (needs "link"). LINKEDIN: "visibility": "PUBLIC|CONNECTIONS|LOGGED_IN_MEMBERS", "disableReshare": true. THREADS: "topicTag": "<one topic>", "linkAttachment": "https://..." (text-only posts). PINTEREST (also): "description": "<max 500>", "altText": "...", "boardSectionId": "<section id>" (title max 100). BLUESKY: "altText": "...", "language": "en", "replyControl": "everybody|nobody|mentioned|following", "contentLabel": "sexual|nudity|porn|graphic-media". TELEGRAM: "silent": true, "protectContent": true (no forwarding or saving), "captionAboveMedia": true, "mediaSpoiler": true, "linkPreview": "off|large|small", "linkPreviewAboveText": true. DISCORD: "username": "<max 80, cannot contain clyde or discord>", "avatarUrl": "https://...", "suppressMentions": true, "silent": true. WORDPRESS (also): "commentStatus": "open|closed". A first comment (firstComment) works on X only today; on Instagram, Facebook, LinkedIn, Threads and YouTube it is not available, so it is removed and the response notes say so. X: {"x": {"settings": {"made_with_ai": true, "paid_partnership": true, "community_id": "<numeric X Community id>"}}} adds X\'s disclosure labels or posts into a Community the account belongs to. X ARTICLE (long-form, X Premium accounts only): {"x": {"content": "<body: # headings, - lists, > quotes, **bold**, *italic*, [links](https://...)>", "settings": {"post_type": "article", "title": "<max 100 chars>"}}} with ONLY X account ids, up to 5 images in media_ids (the first is the cover, 2000x800 looks best; place others inline with a line ![caption](image:2), or they go at the end), no video, body up to 25,000 characters. The body also supports --- dividers, ```code``` blocks, | tables |, a line that is just an X post link (embeds it) and ![caption](https://image-url). Limited to 2 published articles per X account per 24 hours. WORDPRESS BLOG POST: {"wordpress": {"content": "<body, same formatting as X Articles; raw HTML is kept as-is>", "settings": {"title": "<max 200 chars; default = a leading # Heading, else the first line>", "status": "publish|draft|pending|private", "excerpt": "<max 1000>", "tags": ["a"], "categories": ["News"], "slug": "...", "featuredImage": "first|none"}}} with WordPress account ids (other platforms in the same call use the top-level content), up to 20 images + 1 video in media_ids (the first image is the featured image; place others inline with ![caption](image:N), or they go at the end; the video goes at the top), body up to 200,000 characters. tags/categories take arrays or a comma string (categories also take numeric ids); missing tags are created. A blog post with no title is refused with a 400. GOOGLE BUSINESS PROFILE POST (google_business): {"google_business": {"content": "<optional text for Google only, max 1500 chars>", "settings": {"post_type": "update|event|offer", "button": "none|book|order|shop|learn_more|sign_up|call", "button_url": "https://...", "event_title": "<max 58>", "start_date": "YYYY-MM-DD or YYYY-MM-DDTHH:mm", "end_date": "...", "coupon_code": "...", "redeem_url": "https://...", "terms": "..."}}}. Text up to 1500 characters, at most 1 photo (JPG or PNG), no video. button_url is required for every button except call. Event and offer posts need event_title, start_date and end_date (business local time). Offer posts have no button. Do not put phone numbers in the text: Google may reject those posts. An invalid Google Business Profile post is refused with a 400.'),
+      platform_content: z.record(z.any()).optional().describe(createPostPlatformContentDescription(chatgptSurface)),
     },
       annotations: {
         readOnlyHint: false,
@@ -312,7 +441,7 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
     'schedule_post',
     {
       title: 'Schedule Post',
-      description: 'Publish or schedule a DRAFT (created with create_post(draft: true)). Pass scheduled_for to schedule it for a future time, or publish_now: true to publish it right away. Optionally pass account_ids to set/override which accounts it posts to (defaults to the accounts saved on the draft). This is the final step of the review workflow: create_post(draft:true) → review with list_posts(status:"draft")/get_post → schedule_post. Only works on drafts — to re-time an already-scheduled post, use update_post. A draft that targets a WordPress account must have a blog title (platform_content.wordpress.settings.title or a leading "# Heading"), or this returns a 400. A draft that targets a Google Business Profile account must follow its rules (see create_post), or this returns a 400. Irreversible once it publishes: the post becomes public on the connected social accounts, and PostEverywhere cannot recall it.',
+      description: 'Publish or schedule a DRAFT (created with create_post(draft: true)). Pass scheduled_for to schedule it for a future time, or publish_now: true to publish it right away. Optionally pass account_ids to set/override which accounts it posts to (defaults to the accounts saved on the draft). This is the final step of the review workflow: create_post(draft:true) → review with list_posts(status:"draft")/get_post → schedule_post. Only works on drafts — to re-time an already-scheduled post, use update_post. A draft that targets a WordPress account must have a blog title (platform_content.wordpress.settings.title or a leading "# Heading"), or this returns a 400. A draft that targets a Google Business Profile account must follow its rules (see create_post), or this returns a 400. A caption over the platform limit returns 400 content_too_long. Failures PostEverywhere can already see (account needs reconnecting, the platform daily post limit, X length, media the platform refuses) return 400 preflight_failed with error.details.preflight.blockers, same as create_post. Irreversible once it publishes: the post becomes public on the connected social accounts, and PostEverywhere cannot recall it.',
       inputSchema: {
       post_id: z.string().uuid().describe('The UUID of the draft to publish (from create_post or list_posts)'),
       scheduled_for: z.string().optional().describe('ISO 8601 datetime to schedule for (e.g., 2026-06-20T14:00:00Z). Provide this OR publish_now.'),
@@ -395,10 +524,17 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
     'delete_post',
     {
       title: 'Delete Post',
-      description: 'Delete a post from PostEverywhere. This permanently removes the post and all its platform destinations from PostEverywhere. A post that has ALREADY PUBLISHED stays live on the social platforms by default; set delete_on_x: true to also delete its published X (Twitter) copy (other platforms are not deleted). Only set delete_on_x when the user explicitly asks to remove the post from X. Cannot be undone.',
-      inputSchema: {
+      // The approved ChatGPT app keeps its reviewed X-only wording and inputs.
+      description: chatgptSurface
+        ? 'Delete a post from PostEverywhere. This permanently removes the post and all its platform destinations from PostEverywhere. A post that has ALREADY PUBLISHED stays live on the social platforms by default; set delete_on_x: true to also delete its published X (Twitter) copy (other platforms are not deleted). Only set delete_on_x when the user explicitly asks to remove the post from X. Cannot be undone.'
+        : 'Delete a post from PostEverywhere. This permanently removes the post and all its platform destinations from PostEverywhere. A post that has ALREADY PUBLISHED stays live on the social platforms by default. To also delete the published copies, list the platforms in delete_on_platforms (x, instagram, threads, facebook, linkedin, youtube, pinterest, google_business, wordpress, bluesky); only the platforms listed are deleted, and only when the user explicitly asks. WordPress posts go to the trash. Instagram, Threads and YouTube need the account to have allowed deleting; Facebook Stories and later posts of a thread are not deleted. A copy that is already gone counts as deleted. Cannot be undone.',
+      inputSchema: chatgptSurface ? {
       post_id: z.string().uuid().describe('The UUID of the post to delete'),
       delete_on_x: z.boolean().optional().describe('Also delete the published X copy of this post. Default false. Only when the user explicitly asks.'),
+    } : {
+      post_id: z.string().uuid().describe('The UUID of the post to delete'),
+      delete_on_platforms: z.array(z.enum(DELETE_ON_PLATFORMS)).optional().describe('Also delete the published copies on these platforms. Default none. Only when the user explicitly asks.'),
+      delete_on_x: z.boolean().optional().describe('Same as including "x" in delete_on_platforms.'),
     },
       annotations: {
         readOnlyHint: false,
@@ -408,14 +544,29 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
         openWorldHint: true,
       },
     },
-    async ({ post_id, delete_on_x }) => {
-      const result: any = await client.deletePost(post_id, { deleteOnX: delete_on_x === true });
-      const xd: any[] = Array.isArray(result?.x_deletion) ? result.x_deletion : [];
-      const xNote = delete_on_x
-        ? (xd.length === 0 ? ' It had no published X copy.' : xd.every((r) => r.deleted) ? ' Its X copy was deleted too.' : ` X did not delete it: ${xd.find((r) => !r.deleted)?.error || 'unknown error'}.`)
-        : '';
+    async ({ post_id, delete_on_x, delete_on_platforms }: { post_id: string; delete_on_x?: boolean; delete_on_platforms?: string[] }) => {
+      const platforms = chatgptSurface ? [] : (Array.isArray(delete_on_platforms) ? delete_on_platforms : []);
+      const result: any = await client.deletePost(post_id, { deleteOnX: delete_on_x === true, platforms });
+      if (chatgptSurface || platforms.length === 0) {
+        const xd: any[] = Array.isArray(result?.x_deletion) ? result.x_deletion : [];
+        const xNote = delete_on_x
+          ? (xd.length === 0 ? ' It had no published X copy.' : xd.every((r) => r.deleted) ? ' Its X copy was deleted too.' : ` X did not delete it: ${xd.find((r) => !r.deleted)?.error || 'unknown error'}.`)
+          : '';
+        return {
+          content: [{ type: 'text' as const, text: `Post ${post_id} deleted successfully.${xNote}` }],
+        };
+      }
+      // One line per platform asked for, from its <platform>_deletion results.
+      const asked = [...new Set([...(delete_on_x ? ['x'] : []), ...platforms])];
+      const notes = asked.map((p) => {
+        const rows: any[] = Array.isArray(result?.[`${p}_deletion`]) ? result[`${p}_deletion`] : [];
+        const name = DELETE_ON_PLATFORM_LABELS[p] || p;
+        if (rows.length === 0) return ` It had no published ${name} copy.`;
+        const failed = rows.find((r) => !r?.deleted);
+        return failed ? ` ${name} did not delete it: ${failed.error || 'unknown error'}.` : ` Its ${name} copy was deleted too.`;
+      });
       return {
-        content: [{ type: 'text' as const, text: `Post ${post_id} deleted successfully.${xNote}` }],
+        content: [{ type: 'text' as const, text: `Post ${post_id} deleted successfully.${notes.join('')}` }],
       };
     }
   );
@@ -742,6 +893,31 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
     }
   );
 
+  // ─── Workspaces (Nov 3 2026) ──────────────────────────────
+
+  server.registerTool(
+    'list_workspaces',
+    {
+      title: 'List Workspaces',
+      description: 'List the PostEverywhere workspaces this connection can work in. A workspace is usually one client or brand. '
+        + 'Each one shows its id and name, its time zone, the social accounts connected in it, posts waiting for approval and upcoming posts. '
+        + 'Call this first when the user manages more than one client, then pass the workspace name or id as `workspace` on other tools. '
+        + 'Say the workspace name to the user before you create, change, schedule or delete anything. '
+        + 'A connection approved for one workspace lists only that one; to use them all, the user connects again and chooses "All your workspaces".',
+      inputSchema: {},
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const result = await client.listWorkspaces();
+      return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
+    }
+  );
+
   // ─── Platform rules ───────────────────────────────────────
 
   server.registerTool(
@@ -987,6 +1163,29 @@ export function registerTools(rawServer: McpServer, client: PostEverywhereClient
     },
     async ({ id }) => {
       const result = await client.getAccountHealth(id);
+      return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
+    }
+  );
+
+  server.registerTool(
+    'get_account_insights',
+    {
+      title: 'Get Account Insights',
+      description: 'How one connected account is doing, straight from the platform: followers, headline numbers for the period (for example views, reach, impressions, engagement rate), daily trends, audience breakdowns (country, city, age, gender; on LinkedIn Pages job function, seniority, industry, company size and region) and recent posts with their numbers. Works for Instagram, Facebook Pages, Threads, LinkedIn Pages, TikTok, YouTube and Pinterest; other platforms return insights_not_available. Answers come from a 30-minute cache, so asking again is free; refresh=true gets new numbers at most once per 5 minutes per account. notes explains anything the platform does not share (for example Instagram and Threads audience needs 100 followers). A reconnect_needed error means the owner must reconnect the account (create_reconnect_link). For one post\'s results use get_post_results.',
+      inputSchema: {
+        id: z.number().describe('Social account id (from list_accounts)'),
+        days: z.union([z.literal(7), z.literal(30), z.literal(90)]).optional().default(30).describe('Period in days: 7, 30 or 90'),
+        refresh: z.boolean().optional().default(false).describe('Get new numbers instead of the cached ones (at most once per 5 minutes per account)'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ id, days, refresh }) => {
+      const result = await client.getAccountInsights(id, { days, refresh });
       return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
     }
   );
