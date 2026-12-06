@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.15.1 (2026-12-06)
+### Changed
+- Threads chains: `thread_posts` and `create_post` now say a Threads account that allows replies gets the whole thread (each part a reply to the one before). A Threads account connected before mid-November 2026 must be reconnected once; until then it gets part 1 only, and the response says so. Parts on Threads can be up to 500 characters.
+
 ## 1.15.0 (2026-12-06)
 ### Added
 - **More settings in `create_post` `platform_content`** (all optional; posts without them are sent exactly as before):
