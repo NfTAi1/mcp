@@ -135,6 +135,8 @@ Once connected, ask your AI assistant things like:
 ### Accounts
 - `list_accounts` — list all connected social accounts and their health status
 - `get_account` — get details for a specific account (token expiry, can-post status)
+- `get_account_insights` — followers, headline numbers, daily trends and recent posts for one account, straight from the platform
+- `list_workspaces` — each workspace (client or brand) with its accounts, posts waiting for approval and upcoming posts; every tool takes an optional `workspace`
 
 ### Posts
 - `list_posts` — list posts filtered by status (`scheduled`, `published`, `failed`, `draft`) or platform. Drafts include their target accounts + per-platform content so you can review them before publishing.
@@ -142,7 +144,7 @@ Once connected, ask your AI assistant things like:
 - `create_post` — publish now, schedule for later, **or save as a draft for human review** (`draft: true`)
 - `schedule_post` — publish or schedule a **draft** (the approval step — pass `scheduled_for`, or `publish_now: true`)
 - `update_post` — modify a scheduled or draft post (content, schedule time, accounts)
-- `delete_post` — delete a scheduled or draft post
+- `delete_post` — delete a post; add `delete_on_platforms` to also remove the published copies (10 platforms)
 - `get_post_results` — per-platform publishing results, errors, and live URLs
 - `retry_failed_post` — retry every failed destination of a post
 

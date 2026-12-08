@@ -66,6 +66,19 @@ export function validateBaseUrl(raw: string): string {
  */
 export const currentTool = new AsyncLocalStorage<string>();
 
+/**
+ * The workspace a tool call names (all-workspace connections, Nov 3 2026). Sent
+ * as X-PE-Workspace. The API answers an all-workspace key with
+ * X-PE-Workspace-Used / X-PE-Workspace-Name, recorded here so the tool result
+ * can say which workspace it acted in.
+ */
+export interface WorkspaceCall {
+  requested?: string;
+  usedId?: string | null;
+  usedName?: string | null;
+}
+export const currentWorkspace = new AsyncLocalStorage<WorkspaceCall>();
+
 export interface ApiResponse<T = unknown> {
   data: T;
   error: { message: string; code?: string; retryable?: boolean; details?: unknown } | null;
@@ -225,10 +238,19 @@ export class PostEverywhereClient {
         'User-Agent': `posteverywhere-mcp/${MCP_VERSION}`,
         ...(currentTool.getStore() ? { 'X-PE-MCP-Tool': currentTool.getStore() as string } : {}),
         ...(this.surface ? { 'X-PE-MCP-Surface': this.surface } : {}),
+        ...(currentWorkspace.getStore()?.requested ? { 'X-PE-Workspace': currentWorkspace.getStore()!.requested as string } : {}),
         ...(body ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
     });
+
+    const wsCall = currentWorkspace.getStore();
+    const usedId = resp.headers?.get?.('x-pe-workspace-used');
+    if (wsCall && usedId) {
+      wsCall.usedId = usedId;
+      const rawName = resp.headers.get('x-pe-workspace-name');
+      try { wsCall.usedName = rawName ? decodeURIComponent(rawName) : null; } catch { wsCall.usedName = rawName; }
+    }
 
     // Stream the body with a hard size cap instead of resp.text(): an
     // unbounded read lets one oversized response buffer without limit.
@@ -356,8 +378,10 @@ export class PostEverywhereClient {
     return this.request('PATCH', `/posts/${id}`, body);
   }
 
-  async deletePost(id: string, opts: { deleteOnX?: boolean } = {}): Promise<{ deleted: boolean; id: string; x_deletion?: Array<{ xPostId: string; deleted: boolean; error?: string }> }> {
-    return this.request('DELETE', `/posts/${id}${opts.deleteOnX ? '?delete_on_platforms=x' : ''}`);
+  async deletePost(id: string, opts: { deleteOnX?: boolean; platforms?: string[] } = {}): Promise<{ deleted: boolean; id: string; x_deletion?: Array<{ xPostId: string; deleted: boolean; error?: string }>; [key: string]: unknown }> {
+    // Platforms whose live copies are deleted too (?delete_on_platforms=x,facebook,...). None = PostEverywhere only.
+    const platforms = [...new Set([...(opts.deleteOnX ? ['x'] : []), ...(opts.platforms ?? [])])];
+    return this.request('DELETE', `/posts/${id}${platforms.length ? `?delete_on_platforms=${platforms.join(',')}` : ''}`);
   }
 
   // ─── Post Results ──────────────────────────────────────────
@@ -512,6 +536,11 @@ export class PostEverywhereClient {
 
   // ─── Introspection ─────────────────────────────────────────
 
+  /** GET /v1/me/workspaces: the workspaces this connection can use (Nov 3 2026). */
+  async listWorkspaces(): Promise<unknown> {
+    return this.request('GET', '/me/workspaces');
+  }
+
   async getMe(): Promise<{
     api_key: { id: string; key_prefix: string; name: string; scopes: string[]; last_used_at: string; created_at: string; expires_at: string | null } | null;
     scopes: string[];
@@ -606,6 +635,16 @@ export class PostEverywhereClient {
 
   async getAccountHealth(id: number): Promise<any> {
     return this.request('GET', `/accounts/${id}/health`);
+  }
+
+  // ─── Account Insights ──────────────────────────────────────
+
+  async getAccountInsights(id: number, params?: { days?: 7 | 30 | 90; refresh?: boolean }): Promise<any> {
+    const qs = new URLSearchParams();
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.refresh) qs.set('refresh', 'true');
+    const q = qs.toString();
+    return this.request('GET', `/accounts/${id}/insights${q ? `?${q}` : ''}`);
   }
 
   // ─── Account Connect (agent-driven) ────────────────────────

@@ -6,25 +6,7 @@
     "url": "https://github.com/posteverywhere/mcp",
     "source": "github"
   },
-  "version": "1.14.2",
-  "packages": [
-    {
-      "registryType": "npm",
-      "identifier": "@posteverywhere/mcp",
-      "version": "1.14.2",
-      "transport": {
-        "type": "stdio"
-      },
-      "environmentVariables": [
-        {
-          "name": "POSTEVERYWHERE_API_KEY",
-          "description": "PostEverywhere API key (create at app.posteverywhere.ai under Settings, Developers)",
-          "isRequired": true,
-          "isSecret": true
-        }
-      ]
-    }
-  ],
+  "version": "1.15.1",
   "remotes": [
     {
       "type": "streamable-http",
